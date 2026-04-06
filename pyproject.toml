@@ -1,0 +1,38 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eml-sr"
+version = "0.1.0"
+description = "Stable symbolic regression research framework built around the EML operator."
+readme = "PROJECT.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Javier Nunez" },
+]
+dependencies = [
+  "numpy>=2.0",
+  "pandas>=2.2",
+  "sympy>=1.13",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+]
+jax = [
+  "jax>=0.4.30",
+]
+torch = [
+  "torch>=2.4",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eml_sr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
