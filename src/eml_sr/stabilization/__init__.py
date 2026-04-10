@@ -2,4 +2,22 @@
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from eml_sr.stabilization.strategies import (
+    ComplexDomainStrategy,
+    EMLNormStrategy,
+    EvaluationResult,
+    LethalPruningStrategy,
+    SoftClippingStrategy,
+    StabilizationStrategy,
+    evaluate_expression,
+)
+
+__all__ = [
+    "ComplexDomainStrategy",
+    "EMLNormStrategy",
+    "EvaluationResult",
+    "LethalPruningStrategy",
+    "SoftClippingStrategy",
+    "StabilizationStrategy",
+    "evaluate_expression",
+]
