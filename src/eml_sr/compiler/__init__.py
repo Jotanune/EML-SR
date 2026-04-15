@@ -2,4 +2,6 @@
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from eml_sr.compiler.symbolic import CompiledExpression, compile_tree
+
+__all__ = ["CompiledExpression", "compile_tree"]

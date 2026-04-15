@@ -2,4 +2,6 @@
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from eml_sr.data.io import TabularDataset, load_csv_dataset, split_dataset
+
+__all__ = ["TabularDataset", "load_csv_dataset", "split_dataset"]

@@ -2,4 +2,28 @@
 
 from __future__ import annotations
 
-__all__: list[str] = []
+from eml_sr.search.engine import (
+    CandidateScore,
+    GenerationSummary,
+    SearchConfig,
+    SearchDataset,
+    SearchResult,
+    crossover_trees,
+    generate_random_tree,
+    mutate_tree,
+    run_search,
+    score_tree,
+)
+
+__all__ = [
+    "CandidateScore",
+    "GenerationSummary",
+    "SearchConfig",
+    "SearchDataset",
+    "SearchResult",
+    "crossover_trees",
+    "generate_random_tree",
+    "mutate_tree",
+    "run_search",
+    "score_tree",
+]
