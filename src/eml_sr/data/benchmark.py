@@ -10,7 +10,7 @@ from typing import Iterable, Sequence
 from eml_sr.ast import ConstantOne, VariableLeaf
 from eml_sr.compiler import CompiledExpression, compile_tree
 from eml_sr.data.io import TabularDataset, load_csv_dataset, split_dataset
-from eml_sr.metrics import StabilityReport, stability_report
+from eml_sr.metrics.reporting import StabilityReport, stability_report
 from eml_sr.search import CandidateScore, GenerationSummary, SearchConfig, SearchDataset, run_search, score_tree
 from eml_sr.stabilization import EvaluationResult, StabilizationStrategy, evaluate_expression
 
