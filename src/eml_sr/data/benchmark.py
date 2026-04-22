@@ -128,6 +128,67 @@ def load_benchmark_cases_from_manifest(
     return tuple(cases)
 
 
+def generate_feynman_manifest(
+    dataset_root: str | Path,
+    manifest_path: str | Path,
+    train_fraction: float = 0.8,
+    split_seed: int = 0,
+    success_rmse: float = 1e-6,
+    min_valid_ratio: float = 1.0,
+) -> int:
+    """Generate a benchmark manifest from a directory of CSV benchmark files."""
+
+    dataset_directory = Path(dataset_root)
+    if not dataset_directory.exists():
+        raise ValueError(f"Dataset root does not exist: {dataset_directory}")
+    if not dataset_directory.is_dir():
+        raise ValueError(f"Dataset root must be a directory: {dataset_directory}")
+
+    rows: list[dict[str, str]] = []
+    for csv_path in sorted(dataset_directory.glob("*.csv")):
+        header = _read_csv_header(csv_path)
+        target_column = _infer_target_column(header)
+        feature_columns = [column for column in header if column != target_column]
+        if not feature_columns:
+            raise ValueError(f"Dataset '{csv_path.name}' must contain at least one feature column.")
+
+        rows.append(
+            {
+                "name": csv_path.stem,
+                "dataset": csv_path.name,
+                "target_column": target_column,
+                "feature_columns": ",".join(feature_columns),
+                "expected_formula": "",
+                "train_fraction": str(train_fraction),
+                "split_seed": str(split_seed),
+                "success_rmse": str(success_rmse),
+                "min_valid_ratio": str(min_valid_ratio),
+            }
+        )
+
+    manifest_file = Path(manifest_path)
+    manifest_file.parent.mkdir(parents=True, exist_ok=True)
+    with manifest_file.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "name",
+                "dataset",
+                "target_column",
+                "feature_columns",
+                "expected_formula",
+                "train_fraction",
+                "split_seed",
+                "success_rmse",
+                "min_valid_ratio",
+            ],
+        )
+        writer.writeheader()
+        writer.writerows(rows)
+
+    return len(rows)
+
+
 def run_benchmark_case(
     case: BenchmarkCase,
     config: SearchConfig,
@@ -253,11 +314,35 @@ def _parse_optional_list(raw_value: str | None) -> tuple[str, ...] | None:
     return tuple(part.strip() for part in raw_value.split(",") if part.strip())
 
 
+def _read_csv_header(path: Path) -> list[str]:
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        try:
+            header = next(reader)
+        except StopIteration as error:
+            raise ValueError(f"Dataset '{path.name}' is empty.") from error
+
+    cleaned = [column.strip() for column in header if column.strip()]
+    if not cleaned:
+        raise ValueError(f"Dataset '{path.name}' has an empty header.")
+
+    return cleaned
+
+
+def _infer_target_column(header: Sequence[str]) -> str:
+    for candidate in ("target", "y", "output"):
+        if candidate in header:
+            return candidate
+
+    return header[-1]
+
+
 __all__ = [
     "BenchmarkCase",
     "BenchmarkResult",
     "BenchmarkSuiteResult",
     "benchmark_case_from_csv",
+    "generate_feynman_manifest",
     "load_benchmark_cases_from_manifest",
     "run_benchmark_case",
     "summarize_benchmark_suite",
