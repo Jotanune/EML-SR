@@ -10,6 +10,7 @@ from eml_sr.data.benchmark import (
     generate_feynman_manifest,
     load_benchmark_cases_from_manifest,
     run_benchmark_case,
+    run_benchmark_suite,
     summarize_benchmark_suite,
 )
 from eml_sr.data.io import TabularDataset, load_csv_dataset, split_dataset
@@ -24,6 +25,7 @@ __all__ = [
     "load_benchmark_cases_from_manifest",
     "load_csv_dataset",
     "run_benchmark_case",
+    "run_benchmark_suite",
     "split_dataset",
     "summarize_benchmark_suite",
 ]

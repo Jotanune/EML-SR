@@ -233,6 +233,20 @@ def run_benchmark_case(
     )
 
 
+def run_benchmark_suite(
+    manifest_path: str | Path,
+    dataset_root: str | Path,
+    config: SearchConfig,
+    strategy: StabilizationStrategy,
+    required_successes: int = 15,
+) -> BenchmarkSuiteResult:
+    """Run every case in a manifest and summarize rediscovery progress."""
+
+    cases = load_benchmark_cases_from_manifest(manifest_path, dataset_root)
+    results = tuple(run_benchmark_case(case, config, strategy) for case in cases)
+    return summarize_benchmark_suite(results, required_successes=required_successes)
+
+
 def summarize_benchmark_suite(
     results: Iterable[BenchmarkResult],
     required_successes: int = 15,
@@ -345,5 +359,6 @@ __all__ = [
     "generate_feynman_manifest",
     "load_benchmark_cases_from_manifest",
     "run_benchmark_case",
+    "run_benchmark_suite",
     "summarize_benchmark_suite",
 ]
