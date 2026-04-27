@@ -3,7 +3,7 @@
 Purpose: Run a manifest-driven benchmark suite and print a JSON summary.
 Input: A benchmark manifest path plus dataset root and search configuration.
 Output: JSON benchmark suite summary on stdout.
-Usage: python scripts/run_benchmark_suite.py <manifest_path> --dataset-root <dataset_root> --variables x,y
+Usage: python scripts/run_benchmark_suite.py <manifest_path> --dataset-root <dataset_root>
 """
 
 from __future__ import annotations
@@ -33,8 +33,9 @@ def main(args: argparse.Namespace) -> dict[str, object]:
     """Run the benchmark suite and return a structured summary."""
 
     strategy = _build_strategy(args)
+    use_case_features = args.variables is None
     config = SearchConfig(
-        variables=tuple(_split_csv_argument(args.variables)),
+        variables=tuple(_split_csv_argument(args.variables)) if args.variables else ("__manifest__",),
         population_size=args.population_size,
         generations=args.generations,
         max_depth=args.max_depth,
@@ -50,6 +51,7 @@ def main(args: argparse.Namespace) -> dict[str, object]:
         config=config,
         strategy=strategy,
         required_successes=args.required_successes,
+        use_case_features=use_case_features,
     )
     return _to_jsonable(asdict(suite))
 
@@ -102,7 +104,10 @@ if __name__ == "__main__":
     parser.add_argument("manifest_path", help="Path to the benchmark manifest CSV.")
     parser.add_argument("--dataset-root", required=True, help="Directory containing the benchmark CSV files.")
     parser.add_argument("--strategy", default="soft_clipping", choices=["soft_clipping", "complex_domain", "lethal_pruning", "eml_norm"])
-    parser.add_argument("--variables", required=True, help="Comma-separated variable names used by the search config.")
+    parser.add_argument(
+        "--variables",
+        help="Optional comma-separated variable names for every case. If omitted, each manifest row uses its own feature columns.",
+    )
     parser.add_argument("--population-size", type=int, default=32)
     parser.add_argument("--generations", type=int, default=10)
     parser.add_argument("--max-depth", type=int, default=3)

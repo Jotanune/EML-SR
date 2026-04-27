@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -239,11 +239,15 @@ def run_benchmark_suite(
     config: SearchConfig,
     strategy: StabilizationStrategy,
     required_successes: int = 15,
+    use_case_features: bool = False,
 ) -> BenchmarkSuiteResult:
     """Run every case in a manifest and summarize rediscovery progress."""
 
     cases = load_benchmark_cases_from_manifest(manifest_path, dataset_root)
-    results = tuple(run_benchmark_case(case, config, strategy) for case in cases)
+    results = tuple(
+        run_benchmark_case(case, _resolve_case_config(case, config, use_case_features), strategy)
+        for case in cases
+    )
     return summarize_benchmark_suite(results, required_successes=required_successes)
 
 
@@ -274,6 +278,17 @@ def _validate_search_variables(case: BenchmarkCase, config: SearchConfig) -> Non
     missing = sorted(set(config.variables) - set(case.dataset.features))
     if missing:
         raise ValueError(f"SearchConfig variables are missing from the benchmark dataset: {', '.join(missing)}")
+
+
+def _resolve_case_config(
+    case: BenchmarkCase,
+    config: SearchConfig,
+    use_case_features: bool,
+) -> SearchConfig:
+    if not use_case_features:
+        return config
+
+    return replace(config, variables=case.dataset.features)
 
 
 def _to_search_dataset(dataset: TabularDataset) -> SearchDataset:
