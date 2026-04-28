@@ -2,13 +2,14 @@
 """
 Purpose: Run a manifest-driven benchmark suite and print a JSON summary.
 Input: A benchmark manifest path plus dataset root and search configuration.
-Output: JSON benchmark suite summary on stdout.
-Usage: python scripts/run_benchmark_suite.py <manifest_path> --dataset-root <dataset_root>
+Output: JSON benchmark suite summary on stdout, with optional JSON and CSV artifact files.
+Usage: python scripts/run_benchmark_suite.py <manifest_path> --dataset-root <dataset_root> --output results.json --summary-csv summary.csv
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from dataclasses import asdict, is_dataclass
@@ -53,7 +54,32 @@ def main(args: argparse.Namespace) -> dict[str, object]:
         required_successes=args.required_successes,
         use_case_features=use_case_features,
     )
-    return _to_jsonable(asdict(suite))
+    payload = _to_jsonable(asdict(suite))
+    payload["run_context"] = {
+        "manifest_path": str(Path(args.manifest_path)),
+        "dataset_root": str(Path(args.dataset_root)),
+        "strategy": args.strategy,
+        "variable_source": "manifest" if use_case_features else "global",
+        "variables": list(config.variables) if not use_case_features else None,
+        "search_config": {
+            "population_size": args.population_size,
+            "generations": args.generations,
+            "max_depth": args.max_depth,
+            "elite_size": args.elite_size,
+            "mutation_rate": args.mutation_rate,
+            "crossover_rate": args.crossover_rate,
+            "tournament_size": args.tournament_size,
+            "random_seed": args.random_seed,
+            "required_successes": args.required_successes,
+        },
+    }
+
+    if args.output:
+        _write_json(Path(args.output), payload)
+    if args.summary_csv:
+        _write_summary_csv(Path(args.summary_csv), payload)
+
+    return payload
 
 
 def _build_strategy(args: argparse.Namespace):
@@ -82,6 +108,43 @@ def _split_csv_argument(raw_value: str) -> list[str]:
         raise ValueError("At least one variable must be provided.")
 
     return values
+
+
+def _write_json(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_summary_csv(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "case_name",
+                "success",
+                "train_rmse",
+                "test_rmse",
+                "valid_ratio",
+                "selection_source",
+                "compiled_expression",
+                "expected_formula",
+            ],
+        )
+        writer.writeheader()
+        for case in payload.get("case_results", []):
+            writer.writerow(
+                {
+                    "case_name": case["case_name"],
+                    "success": case["success"],
+                    "train_rmse": case["train_rmse"],
+                    "test_rmse": case["test_rmse"],
+                    "valid_ratio": case["stability"]["valid_ratio"],
+                    "selection_source": case["selection_source"],
+                    "compiled_expression": case["compiled_expression"]["human_readable"],
+                    "expected_formula": case["expected_formula"] or "",
+                }
+            )
 
 
 def _to_jsonable(value):
@@ -121,6 +184,8 @@ if __name__ == "__main__":
     parser.add_argument("--exp-input-limit", type=float, default=10.0)
     parser.add_argument("--positive-limit", type=float, default=10.0)
     parser.add_argument("--imaginary-penalty", type=float, default=100.0)
+    parser.add_argument("--output", help="Optional path to write the full JSON payload.")
+    parser.add_argument("--summary-csv", help="Optional path to write a per-case CSV summary.")
     arguments = parser.parse_args()
 
     try:
