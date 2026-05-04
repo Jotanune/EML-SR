@@ -205,11 +205,27 @@ def run_benchmark_case(
     seed_candidates = _score_seed_library(train_search, case.dataset.features, strategy)
     selected_candidate, selection_source = _pick_best_candidate(search_result.best_candidate, seed_candidates)
 
-    train_score = score_tree(selected_candidate.tree, train_search, strategy)
-    test_score = score_tree(selected_candidate.tree, test_search, strategy)
+    train_score = score_tree(
+        selected_candidate.tree,
+        train_search,
+        strategy,
+        affine_transform=selected_candidate.affine_transform,
+        fit_affine=False,
+    )
+    test_score = score_tree(
+        selected_candidate.tree,
+        test_search,
+        strategy,
+        affine_transform=selected_candidate.affine_transform,
+        fit_affine=False,
+    )
     evaluation_results = _evaluate_dataset(selected_candidate.tree, case.dataset, strategy)
     stability = stability_report(evaluation_results)
-    compiled_expression = compile_tree(selected_candidate.tree)
+    compiled_expression = compile_tree(
+        selected_candidate.tree,
+        scale=selected_candidate.affine_transform.scale,
+        bias=selected_candidate.affine_transform.bias,
+    )
     success = (
         train_score.rmse <= case.success_rmse
         and test_score.rmse <= case.success_rmse
@@ -332,6 +348,8 @@ def _candidate_key(candidate: CandidateScore) -> tuple[float, float, float, str]
         candidate.fitness,
         candidate.rmse,
         candidate.stability_penalty,
+        candidate.tree.depth(),
+        len(candidate.tree.serialize()),
         candidate.tree.serialize(),
     )
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eml_sr.search.engine import (
+    AffineTransform,
     CandidateScore,
     GenerationSummary,
     SearchConfig,
@@ -16,6 +17,7 @@ from eml_sr.search.engine import (
 )
 
 __all__ = [
+    "AffineTransform",
     "CandidateScore",
     "GenerationSummary",
     "SearchConfig",

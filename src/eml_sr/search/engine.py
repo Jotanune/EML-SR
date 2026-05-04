@@ -75,11 +75,23 @@ class SearchConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AffineTransform:
+    """Affine post-transform applied to raw tree outputs before scoring."""
+
+    scale: float = 1.0
+    bias: float = 0.0
+
+    def apply(self, value: float) -> float:
+        return (self.scale * value) + self.bias
+
+
+@dataclass(frozen=True, slots=True)
 class CandidateScore:
     """Score details for one candidate expression tree."""
 
     tree: Expression
     predictions: tuple[float, ...]
+    affine_transform: AffineTransform
     rmse: float
     stability_penalty: float
     fitness: float
@@ -129,10 +141,12 @@ def score_tree(
     tree: Expression,
     dataset: SearchDataset,
     strategy: StabilizationStrategy,
+    affine_transform: AffineTransform | None = None,
+    fit_affine: bool = True,
 ) -> CandidateScore:
     """Score one tree against a dataset under a stabilization strategy."""
 
-    predictions: list[float] = []
+    raw_predictions: list[float] = []
     squared_errors: list[float] = []
     events: set[str] = set()
     stability_penalty = 0.0
@@ -141,26 +155,33 @@ def score_tree(
     for sample, target in zip(dataset.samples, dataset.targets, strict=True):
         result = evaluate_expression(tree, sample, strategy)
         prediction = _prediction_to_float(result.value)
-        predictions.append(prediction)
+        raw_predictions.append(prediction)
         events.update(result.events)
         is_valid = is_valid and result.is_valid
-
-        if not math.isfinite(prediction):
-            squared_errors.append(math.inf)
-        else:
-            squared_errors.append((prediction - target) ** 2)
 
         if math.isfinite(stability_penalty) and math.isfinite(result.penalty):
             stability_penalty += result.penalty
         else:
             stability_penalty = math.inf
 
+    resolved_affine = _fit_affine_transform(raw_predictions, dataset.targets) if fit_affine else affine_transform
+    if resolved_affine is None:
+        resolved_affine = AffineTransform()
+
+    predictions = tuple(_apply_affine_prediction(prediction, resolved_affine) for prediction in raw_predictions)
+    for prediction, target in zip(predictions, dataset.targets, strict=True):
+        if not math.isfinite(prediction):
+            squared_errors.append(math.inf)
+        else:
+            squared_errors.append((prediction - target) ** 2)
+
     rmse = math.sqrt(sum(squared_errors) / len(squared_errors)) if all(math.isfinite(value) for value in squared_errors) else math.inf
     fitness = rmse + stability_penalty if math.isfinite(rmse) and math.isfinite(stability_penalty) else math.inf
 
     return CandidateScore(
         tree=tree,
-        predictions=tuple(predictions),
+        predictions=predictions,
+        affine_transform=resolved_affine,
         rmse=rmse,
         stability_penalty=stability_penalty,
         fitness=fitness,
@@ -272,6 +293,44 @@ def _prediction_to_float(value: float | complex) -> float:
     return float(value)
 
 
+def _fit_affine_transform(
+    predictions: Sequence[float],
+    targets: Sequence[float],
+) -> AffineTransform:
+    finite_pairs = [
+        (float(prediction), float(target))
+        for prediction, target in zip(predictions, targets, strict=True)
+        if math.isfinite(prediction) and math.isfinite(target)
+    ]
+    if not finite_pairs:
+        return AffineTransform()
+
+    raw_values = [pair[0] for pair in finite_pairs]
+    target_values = [pair[1] for pair in finite_pairs]
+    mean_prediction = sum(raw_values) / len(raw_values)
+    mean_target = sum(target_values) / len(target_values)
+    prediction_variance = sum((value - mean_prediction) ** 2 for value in raw_values)
+
+    if prediction_variance == 0.0:
+        return AffineTransform(scale=0.0, bias=mean_target)
+
+    covariance = sum(
+        (prediction - mean_prediction) * (target - mean_target)
+        for prediction, target in finite_pairs
+    )
+    scale = covariance / prediction_variance
+    bias = mean_target - (scale * mean_prediction)
+    return AffineTransform(scale=scale, bias=bias)
+
+
+def _apply_affine_prediction(prediction: float, affine_transform: AffineTransform) -> float:
+    if not math.isfinite(prediction):
+        return math.inf
+
+    transformed = affine_transform.apply(prediction)
+    return transformed if math.isfinite(transformed) else math.inf
+
+
 def _collect_paths(tree: Expression, path: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], Expression]]:
     paths = [(path, tree)]
     if isinstance(tree, EMLNode):
@@ -332,11 +391,14 @@ def _score_sort_key(candidate: CandidateScore) -> tuple[float, float, float, str
         candidate.fitness,
         candidate.rmse,
         candidate.stability_penalty,
+        candidate.tree.depth(),
+        len(candidate.tree.serialize()),
         candidate.tree.serialize(),
     )
 
 
 __all__ = [
+    "AffineTransform",
     "CandidateScore",
     "GenerationSummary",
     "SearchConfig",
