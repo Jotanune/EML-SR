@@ -152,6 +152,7 @@ def test_run_benchmark_suite_script_writes_output_artifacts(tmp_path: Path) -> N
     assert file_payload == stdout_payload
     assert stdout_payload["run_context"]["strategy"] == "soft_clipping"
     assert stdout_payload["run_context"]["variable_source"] == "global"
+    assert stdout_payload["run_context"]["search_config"]["macro_seed_ratio"] == 0.2
     assert summary_lines[0] == (
         "case_name,success,train_rmse,test_rmse,valid_ratio,selection_source,compiled_expression,expected_formula"
     )

@@ -10,8 +10,12 @@ from eml_sr.search import (
     AffineTransform,
     SearchConfig,
     SearchDataset,
+    build_division_macro,
+    build_macro_seed_library,
+    build_product_macro,
     crossover_trees,
     generate_random_tree,
+    initialize_population,
     mutate_tree,
     run_search,
     score_tree,
@@ -58,6 +62,50 @@ def test_mutation_and_crossover_preserve_depth_budget() -> None:
 
     assert mutated.depth() <= 2
     assert crossed.depth() <= 2
+
+
+def test_macro_builders_create_structured_eml_subtrees() -> None:
+    product_macro = build_product_macro(VariableLeaf("x"), VariableLeaf("y"))
+    division_macro = build_division_macro(VariableLeaf("x"), VariableLeaf("y"))
+
+    assert isinstance(product_macro, EMLNode)
+    assert isinstance(division_macro, EMLNode)
+    assert product_macro.depth() == 3
+    assert division_macro.depth() == 3
+    assert product_macro.variables() == ("x", "y")
+    assert division_macro.variables() == ("x", "y")
+    assert product_macro.serialize() != division_macro.serialize()
+
+
+def test_macro_seed_library_is_unique_and_respects_depth_budget() -> None:
+    macro_library = build_macro_seed_library(variables=("x", "y"), max_depth=3)
+    serializations = [tree.serialize() for tree in macro_library]
+
+    assert macro_library
+    assert len(serializations) == len(set(serializations))
+    assert all(tree.depth() <= 3 for tree in macro_library)
+    assert any("var:x" in serialization and "var:y" in serialization for serialization in serializations)
+
+
+def test_initialize_population_injects_macro_seeds_deterministically() -> None:
+    config = SearchConfig(
+        variables=("x", "y"),
+        population_size=10,
+        generations=0,
+        max_depth=3,
+        random_seed=13,
+    )
+    macro_serializations = {
+        tree.serialize()
+        for tree in build_macro_seed_library(config.variables, config.max_depth)
+    }
+
+    population_a = initialize_population(random.Random(13), config)
+    population_b = initialize_population(random.Random(13), config)
+
+    assert len(population_a) == config.population_size
+    assert [tree.serialize() for tree in population_a] == [tree.serialize() for tree in population_b]
+    assert all(tree.serialize() in macro_serializations for tree in population_a[:2])
 
 
 def test_score_tree_fits_affine_transform_for_linear_rescaling() -> None:

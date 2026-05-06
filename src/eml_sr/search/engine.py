@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import random
 from dataclasses import dataclass
+from itertools import product
 from typing import Iterable, Mapping, Sequence
 
 from eml_sr.ast import ConstantOne, EMLNode, Expression, VariableLeaf
@@ -51,6 +52,7 @@ class SearchConfig:
     crossover_rate: float = 0.65
     tournament_size: int = 3
     random_seed: int = 0
+    macro_seed_ratio: float = 0.2
 
     def __post_init__(self) -> None:
         normalized_variables = tuple(variable.strip() for variable in self.variables if variable.strip())
@@ -70,6 +72,8 @@ class SearchConfig:
             raise ValueError("crossover_rate must be between 0 and 1.")
         if self.tournament_size < 1:
             raise ValueError("tournament_size must be at least 1.")
+        if not 0.0 <= self.macro_seed_ratio <= 1.0:
+            raise ValueError("macro_seed_ratio must be between 0 and 1.")
 
         object.__setattr__(self, "variables", normalized_variables)
 
@@ -135,6 +139,78 @@ def generate_random_tree(
         generate_random_tree(rng, variables, max_depth - 1),
         generate_random_tree(rng, variables, max_depth - 1),
     )
+
+
+def build_product_macro(left_operand: Expression, right_operand: Expression) -> Expression:
+    """Build a product-like EML subtree from two operands."""
+
+    return _macro_exp_like(
+        EMLNode(
+            _macro_log_like(left_operand),
+            _macro_log_like(right_operand),
+        )
+    )
+
+
+def build_division_macro(numerator: Expression, denominator: Expression) -> Expression:
+    """Build a division-like EML subtree from two operands."""
+
+    return _macro_exp_like(
+        EMLNode(
+            _macro_log_like(numerator),
+            denominator,
+        )
+    )
+
+
+def build_macro_seed_library(
+    variables: Sequence[str],
+    max_depth: int,
+) -> tuple[Expression, ...]:
+    """Build the deterministic macro library available for generation-0 seeding."""
+
+    variable_terminals: tuple[Expression, ...] = tuple(VariableLeaf(variable) for variable in variables)
+    division_numerators: tuple[Expression, ...] = (ConstantOne(), *variable_terminals)
+    macro_candidates: dict[str, Expression] = {}
+
+    for left_operand, right_operand in product(variable_terminals, repeat=2):
+        product_macro = build_product_macro(left_operand, right_operand)
+        if product_macro.depth() <= max_depth:
+            macro_candidates.setdefault(product_macro.serialize(), product_macro)
+
+    for left_operand, right_operand in product(division_numerators, variable_terminals):
+        if left_operand.serialize() != right_operand.serialize():
+            division_macro = build_division_macro(left_operand, right_operand)
+            if division_macro.depth() <= max_depth:
+                macro_candidates.setdefault(division_macro.serialize(), division_macro)
+
+    return tuple(macro_candidates[key] for key in sorted(macro_candidates))
+
+
+def initialize_population(
+    rng: random.Random,
+    config: SearchConfig,
+) -> list[Expression]:
+    """Create the initial population, preferring deterministic macro seeds first."""
+
+    macro_library = list(build_macro_seed_library(config.variables, config.max_depth))
+    macro_seed_count = _resolve_macro_seed_count(
+        population_size=config.population_size,
+        macro_seed_ratio=config.macro_seed_ratio,
+        available_macros=len(macro_library),
+    )
+    seeded_population: list[Expression] = []
+
+    if macro_seed_count:
+        shuffled_macros = list(macro_library)
+        rng.shuffle(shuffled_macros)
+        for index in range(macro_seed_count):
+            seeded_population.append(shuffled_macros[index % len(shuffled_macros)])
+
+    while len(seeded_population) < config.population_size:
+        seeded_population.append(generate_random_tree(rng, config.variables, config.max_depth))
+
+    return seeded_population
 
 
 def score_tree(
@@ -228,7 +304,7 @@ def run_search(
     """Run a baseline genetic search loop and return the best discovered tree."""
 
     rng = random.Random(config.random_seed)
-    population = [generate_random_tree(rng, config.variables, config.max_depth) for _ in range(config.population_size)]
+    population = initialize_population(rng, config)
     history: list[GenerationSummary] = []
     best_candidate: CandidateScore | None = None
 
@@ -284,6 +360,14 @@ def _random_terminal(rng: random.Random, variables: Sequence[str]) -> Expression
     options: list[Expression] = [ConstantOne()]
     options.extend(VariableLeaf(variable) for variable in variables)
     return rng.choice(options)
+
+
+def _macro_log_like(operand: Expression) -> Expression:
+    return EMLNode(ConstantOne(), operand)
+
+
+def _macro_exp_like(operand: Expression) -> Expression:
+    return EMLNode(operand, ConstantOne())
 
 
 def _prediction_to_float(value: float | complex) -> float:
@@ -386,6 +470,18 @@ def _tournament_select(
     return min(sampled, key=_score_sort_key)
 
 
+def _resolve_macro_seed_count(
+    population_size: int,
+    macro_seed_ratio: float,
+    available_macros: int,
+) -> int:
+    if macro_seed_ratio == 0.0 or available_macros == 0:
+        return 0
+
+    requested = max(1, math.ceil(population_size * macro_seed_ratio))
+    return min(population_size, requested)
+
+
 def _score_sort_key(candidate: CandidateScore) -> tuple[float, float, float, str]:
     return (
         candidate.fitness,
@@ -404,8 +500,12 @@ __all__ = [
     "SearchConfig",
     "SearchDataset",
     "SearchResult",
+    "build_division_macro",
+    "build_macro_seed_library",
+    "build_product_macro",
     "crossover_trees",
     "generate_random_tree",
+    "initialize_population",
     "mutate_tree",
     "run_search",
     "score_tree",

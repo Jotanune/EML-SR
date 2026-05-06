@@ -45,6 +45,7 @@ def main(args: argparse.Namespace) -> dict[str, object]:
         crossover_rate=args.crossover_rate,
         tournament_size=args.tournament_size,
         random_seed=args.random_seed,
+        macro_seed_ratio=args.macro_seed_ratio,
     )
     suite = run_benchmark_suite(
         manifest_path=args.manifest_path,
@@ -70,6 +71,7 @@ def main(args: argparse.Namespace) -> dict[str, object]:
             "crossover_rate": args.crossover_rate,
             "tournament_size": args.tournament_size,
             "random_seed": args.random_seed,
+            "macro_seed_ratio": args.macro_seed_ratio,
             "required_successes": args.required_successes,
         },
     }
@@ -179,6 +181,7 @@ if __name__ == "__main__":
     parser.add_argument("--crossover-rate", type=float, default=0.65)
     parser.add_argument("--tournament-size", type=int, default=3)
     parser.add_argument("--random-seed", type=int, default=0)
+    parser.add_argument("--macro-seed-ratio", type=float, default=0.2)
     parser.add_argument("--required-successes", type=int, default=15)
     parser.add_argument("--output-limit", type=float, default=10.0)
     parser.add_argument("--exp-input-limit", type=float, default=10.0)
