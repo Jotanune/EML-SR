@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from eml_sr.stabilization.batch import evaluate_expression_numpy
 from eml_sr.stabilization.strategies import (
     ComplexDomainStrategy,
     EMLNormStrategy,
@@ -20,4 +21,5 @@ __all__ = [
     "SoftClippingStrategy",
     "StabilizationStrategy",
     "evaluate_expression",
+    "evaluate_expression_numpy",
 ]

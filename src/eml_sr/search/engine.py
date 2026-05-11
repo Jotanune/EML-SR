@@ -8,8 +8,12 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Iterable, Mapping, Sequence
 
+import numpy as np
+
 from eml_sr.ast import ConstantOne, EMLNode, Expression, VariableLeaf
 from eml_sr.stabilization import StabilizationStrategy, evaluate_expression
+from eml_sr.stabilization.batch import evaluate_expression_numpy
+from eml_sr.stabilization.strategies import SoftClippingStrategy
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,6 +270,77 @@ def score_tree(
     )
 
 
+def _dataset_to_numpy(dataset: SearchDataset) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    """Pre-extract a SearchDataset into contiguous NumPy arrays for batch evaluation."""
+    features = dataset.features
+    inputs_np = {feat: np.array([sample[feat] for sample in dataset.samples], dtype=float) for feat in features}
+    targets_np = np.array(dataset.targets, dtype=float)
+    return inputs_np, targets_np
+
+
+def _fit_affine_numpy(predictions: np.ndarray, targets: np.ndarray) -> AffineTransform:
+    """Least-squares affine fit using NumPy array operations."""
+    finite_mask = np.isfinite(predictions) & np.isfinite(targets)
+    if not finite_mask.any():
+        return AffineTransform()
+
+    p = predictions[finite_mask]
+    t = targets[finite_mask]
+    mean_p = float(p.mean())
+    mean_t = float(t.mean())
+    var_p = float(((p - mean_p) ** 2).mean())
+
+    if var_p == 0.0:
+        return AffineTransform(scale=0.0, bias=mean_t)
+
+    cov = float(((p - mean_p) * (t - mean_t)).mean())
+    scale = cov / var_p
+    bias = mean_t - scale * mean_p
+    return AffineTransform(scale=scale, bias=bias)
+
+
+def score_tree_numpy(
+    tree: Expression,
+    inputs_np: dict[str, np.ndarray],
+    targets_np: np.ndarray,
+    strategy: SoftClippingStrategy,
+) -> CandidateScore:
+    """Fast vectorized scoring using NumPy batch evaluation.
+
+    Evaluates ``tree`` over all rows in ``inputs_np`` simultaneously then fits
+    an affine transform and computes RMSE.  Only ``SoftClippingStrategy`` is
+    supported; pass the strategy instance so that its clip limits are honoured.
+    """
+    raw_predictions = evaluate_expression_numpy(
+        tree,
+        inputs_np,
+        output_limit=strategy.output_limit,
+        exp_input_limit=strategy.exp_input_limit,
+        positive_limit=strategy.positive_limit,
+    )
+    affine = _fit_affine_numpy(raw_predictions, targets_np)
+    scaled = np.where(
+        np.isfinite(raw_predictions),
+        affine.scale * raw_predictions + affine.bias,
+        np.inf,
+    )
+    scaled = np.where(np.isfinite(scaled), scaled, np.inf)
+    squared_errors = np.where(np.isfinite(scaled), (scaled - targets_np) ** 2, np.inf)
+    rmse = float(np.sqrt(squared_errors.mean())) if bool(np.all(np.isfinite(squared_errors))) else math.inf
+    fitness = rmse
+
+    return CandidateScore(
+        tree=tree,
+        predictions=tuple(float(p) for p in scaled),
+        affine_transform=affine,
+        rmse=rmse,
+        stability_penalty=0.0,
+        fitness=fitness,
+        is_valid=True,
+        events=(),
+    )
+
+
 def mutate_tree(
     tree: Expression,
     rng: random.Random,
@@ -301,18 +376,36 @@ def run_search(
     config: SearchConfig,
     strategy: StabilizationStrategy,
 ) -> SearchResult:
-    """Run a baseline genetic search loop and return the best discovered tree."""
+    """Run a baseline genetic search loop and return the best discovered tree.
 
+    When ``strategy`` is a ``SoftClippingStrategy`` the evaluation loop uses the
+    NumPy-vectorized fast path: the dataset is pre-extracted into contiguous arrays
+    once and each tree is scored over all rows in a single recursive NumPy pass.
+    All other strategies fall back to the original scalar evaluation loop.
+    """
     rng = random.Random(config.random_seed)
     population = initialize_population(rng, config)
     history: list[GenerationSummary] = []
     best_candidate: CandidateScore | None = None
 
+    use_numpy_backend = isinstance(strategy, SoftClippingStrategy)
+    inputs_np: dict[str, np.ndarray] | None = None
+    targets_np: np.ndarray | None = None
+    if use_numpy_backend:
+        inputs_np, targets_np = _dataset_to_numpy(dataset)
+
     for generation in range(config.generations + 1):
-        scored_population = sorted(
-            (score_tree(tree, dataset, strategy) for tree in population),
-            key=_score_sort_key,
-        )
+        if use_numpy_backend:
+            assert inputs_np is not None and targets_np is not None
+            scored_population = sorted(
+                (score_tree_numpy(tree, inputs_np, targets_np, strategy) for tree in population),
+                key=_score_sort_key,
+            )
+        else:
+            scored_population = sorted(
+                (score_tree(tree, dataset, strategy) for tree in population),
+                key=_score_sort_key,
+            )
         generation_best = scored_population[0]
         if best_candidate is None or _score_sort_key(generation_best) < _score_sort_key(best_candidate):
             best_candidate = generation_best
@@ -509,4 +602,5 @@ __all__ = [
     "mutate_tree",
     "run_search",
     "score_tree",
+    "score_tree_numpy",
 ]

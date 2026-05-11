@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import random
 
-from eml_sr.ast import EMLNode, VariableLeaf
+from eml_sr.ast import ConstantOne, EMLNode, VariableLeaf
+import numpy as np
+
 from eml_sr.search import (
     AffineTransform,
     SearchConfig,
@@ -19,6 +21,7 @@ from eml_sr.search import (
     mutate_tree,
     run_search,
     score_tree,
+    score_tree_numpy,
 )
 from eml_sr.stabilization import ComplexDomainStrategy, SoftClippingStrategy
 
@@ -165,3 +168,59 @@ def test_run_search_is_reproducible_and_non_regressive() -> None:
     assert result_a.best_candidate.tree.serialize() == result_b.best_candidate.tree.serialize()
     assert result_a.history == result_b.history
     assert result_a.history[-1].best_fitness <= result_a.history[0].best_fitness
+
+
+# ---------------------------------------------------------------------------
+# NumPy vectorized fast path
+# ---------------------------------------------------------------------------
+
+
+def test_score_tree_numpy_matches_scalar_rmse_on_soft_clipping() -> None:
+    """score_tree_numpy must agree with scalar score_tree RMSE to high precision."""
+    dataset = SearchDataset(
+        samples=[{"x": float(i)} for i in range(10)],
+        targets=[float(i) * 2.0 for i in range(10)],
+    )
+    tree = EMLNode(VariableLeaf("x"), ConstantOne())
+    strategy = SoftClippingStrategy()
+
+    scalar_score = score_tree(tree, dataset, strategy)
+    inputs_np = {"x": np.array([float(i) for i in range(10)])}
+    targets_np = np.array([float(i) * 2.0 for i in range(10)])
+    numpy_score = score_tree_numpy(tree, inputs_np, targets_np, strategy)
+
+    assert math.isclose(scalar_score.rmse, numpy_score.rmse, rel_tol=1e-6)
+    assert numpy_score.is_valid
+    assert math.isfinite(numpy_score.rmse)
+
+
+def test_score_tree_numpy_affine_transform_matches_scalar() -> None:
+    """Affine fit from numpy path must match scalar path."""
+    dataset = SearchDataset(
+        samples=({"x": 0.0}, {"x": 1.0}, {"x": 2.0}),
+        targets=(3.0, 5.0, 7.0),
+    )
+    tree = VariableLeaf("x")
+    strategy = SoftClippingStrategy()
+
+    inputs_np = {"x": np.array([0.0, 1.0, 2.0])}
+    targets_np = np.array([3.0, 5.0, 7.0])
+    numpy_score = score_tree_numpy(tree, inputs_np, targets_np, strategy)
+
+    assert math.isclose(numpy_score.affine_transform.scale, 2.0, rel_tol=1e-6)
+    assert math.isclose(numpy_score.affine_transform.bias, 3.0, rel_tol=1e-6)
+    assert math.isclose(numpy_score.rmse, 0.0, abs_tol=1e-10)
+
+
+def test_run_search_with_numpy_backend_produces_finite_result() -> None:
+    """run_search must converge to a finite RMSE using the numpy fast path."""
+    dataset = SearchDataset(
+        samples=[{"x": float(i)} for i in range(20)],
+        targets=[float(i) * 2.0 for i in range(20)],
+    )
+    config = SearchConfig(variables=("x",), population_size=16, generations=5, random_seed=42)
+    result = run_search(dataset, config, SoftClippingStrategy())
+
+    assert result.best_candidate.is_valid
+    assert math.isfinite(result.best_candidate.rmse)
+    assert result.best_candidate.rmse < 1e6

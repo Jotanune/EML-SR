@@ -18,6 +18,7 @@ from eml_sr.search.engine import (
     mutate_tree,
     run_search,
     score_tree,
+    score_tree_numpy,
 )
 
 __all__ = [
@@ -36,4 +37,5 @@ __all__ = [
     "mutate_tree",
     "run_search",
     "score_tree",
+    "score_tree_numpy",
 ]
