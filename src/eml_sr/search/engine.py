@@ -172,6 +172,11 @@ def build_division_macro(numerator: Expression, denominator: Expression) -> Expr
     )
 
 
+def crear_macro_division(nodo_numerador: Expression, nodo_denominador: Expression) -> Expression:
+    """Crea un subárbol EML ya pre-ensamblado que, por su topología, emula una división."""
+    return build_division_macro(nodo_numerador, nodo_denominador)
+
+
 def build_macro_seed_library(
     variables: Sequence[str],
     max_depth: int,
@@ -601,6 +606,7 @@ __all__ = [
     "build_division_macro",
     "build_macro_seed_library",
     "build_product_macro",
+    "crear_macro_division",
     "crear_macro_producto",
     "crossover_trees",
     "generate_random_tree",
