@@ -156,6 +156,11 @@ def build_product_macro(left_operand: Expression, right_operand: Expression) -> 
     )
 
 
+def crear_macro_producto(nodo_x: Expression, nodo_y: Expression) -> Expression:
+    """Crea un subárbol EML ya pre-ensamblado que, por su topología, emula una multiplicación."""
+    return build_product_macro(nodo_x, nodo_y)
+
+
 def build_division_macro(numerator: Expression, denominator: Expression) -> Expression:
     """Build a division-like EML subtree from two operands."""
 
@@ -596,6 +601,7 @@ __all__ = [
     "build_division_macro",
     "build_macro_seed_library",
     "build_product_macro",
+    "crear_macro_producto",
     "crossover_trees",
     "generate_random_tree",
     "initialize_population",

@@ -15,6 +15,7 @@ from eml_sr.search import (
     build_division_macro,
     build_macro_seed_library,
     build_product_macro,
+    crear_macro_producto,
     crossover_trees,
     generate_random_tree,
     initialize_population,
@@ -78,6 +79,16 @@ def test_macro_builders_create_structured_eml_subtrees() -> None:
     assert product_macro.variables() == ("x", "y")
     assert division_macro.variables() == ("x", "y")
     assert product_macro.serialize() != division_macro.serialize()
+
+
+def test_crear_macro_producto_creates_valid_product_tree() -> None:
+    x = VariableLeaf("x")
+    y = VariableLeaf("y")
+    product_tree = crear_macro_producto(x, y)
+    assert isinstance(product_tree, EMLNode)
+    assert product_tree.depth() == 3
+    assert product_tree.variables() == ("x", "y")
+    assert product_tree.serialize() == build_product_macro(x, y).serialize()
 
 
 def test_macro_seed_library_is_unique_and_respects_depth_budget() -> None:
