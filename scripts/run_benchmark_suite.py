@@ -173,8 +173,8 @@ if __name__ == "__main__":
         "--variables",
         help="Optional comma-separated variable names for every case. If omitted, each manifest row uses its own feature columns.",
     )
-    parser.add_argument("--population-size", type=int, default=32)
-    parser.add_argument("--generations", type=int, default=10)
+    parser.add_argument("--population-size", type=int, default=200)
+    parser.add_argument("--generations", type=int, default=100)
     parser.add_argument("--max-depth", type=int, default=3)
     parser.add_argument("--elite-size", type=int, default=2)
     parser.add_argument("--mutation-rate", type=float, default=0.35)

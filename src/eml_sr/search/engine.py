@@ -48,8 +48,8 @@ class SearchConfig:
     """Configuration for the baseline genetic search loop."""
 
     variables: tuple[str, ...]
-    population_size: int = 32
-    generations: int = 10
+    population_size: int = 200
+    generations: int = 100
     max_depth: int = 3
     elite_size: int = 2
     mutation_rate: float = 0.35
