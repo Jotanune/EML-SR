@@ -44,3 +44,12 @@ def test_compile_nested_tree_preserves_structure() -> None:
     assert compiled.variables == ("x", "y")
     assert "exp(exp(x) - log(1))" in compiled.human_readable
     assert "log(exp(y) - log(x))" in compiled.human_readable
+
+
+def test_compile_tree_with_simplify() -> None:
+    tree = EMLNode(VariableLeaf("x"), ConstantOne())
+    compiled_raw = compile_tree(tree, simplify=False)
+    compiled_simplified = compile_tree(tree, simplify=True)
+
+    assert compiled_raw.human_readable == "exp(x) - log(1)"
+    assert compiled_simplified.human_readable == "exp(x)"

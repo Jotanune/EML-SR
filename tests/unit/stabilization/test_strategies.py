@@ -30,16 +30,23 @@ def test_soft_clipping_strategy_keeps_overflow_prone_tree_finite() -> None:
     assert "soft_clipped" in result.events
 
 
-def test_complex_domain_strategy_tracks_imaginary_penalty() -> None:
+def test_complex_domain_strategy_evaluates_to_real_part() -> None:
+    """ComplexDomainStrategy now returns the real part of the root as a float.
+
+    The imaginary component is discarded at the root, enabling Euler-identity
+    trig macros (Re(e^{ix}) = cos x) to evaluate cleanly.  The
+    ``complex_promotion`` event still fires to record that complex arithmetic
+    was used internally.
+    """
     result = evaluate_expression(
         EMLNode(VariableLeaf("x"), VariableLeaf("y")),
         {"x": 0.0, "y": -1.0},
         ComplexDomainStrategy(imaginary_penalty=25.0),
     )
 
-    assert isinstance(result.value, complex)
-    assert not result.is_valid
-    assert result.penalty > 0.0
+    assert isinstance(result.value, float)
+    assert result.is_valid
+    assert result.penalty == 0.0
     assert "complex_promotion" in result.events
 
 

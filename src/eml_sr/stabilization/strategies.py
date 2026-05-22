@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Mapping
 
-from eml_sr.ast import ConstantOne, EMLNode, Expression, VariableLeaf
+from eml_sr.ast import ConstantOne, ConstantLeaf, EMLNode, Expression, VariableLeaf
 
 Numeric = float | complex
 
@@ -26,14 +26,13 @@ class EvaluationResult:
 
 
 def _soft_clip(value: float, limit: float) -> tuple[float, bool]:
-    clipped = math.tanh(value / limit) * limit
+    clipped = max(-limit, min(limit, value))
     changed = not math.isclose(clipped, value, rel_tol=1e-9, abs_tol=1e-9)
     return clipped, changed
 
 
-def _project_positive(value: float, limit: float, epsilon: float = 1e-6) -> tuple[float, bool]:
-    span = max(limit - epsilon, epsilon)
-    projected = epsilon + ((math.tanh(value / limit) + 1.0) * 0.5 * span)
+def _project_positive(value: float, limit: float, epsilon: float = 1e-300) -> tuple[float, bool]:
+    projected = max(epsilon, min(limit, value))
     changed = not math.isclose(projected, value, rel_tol=1e-9, abs_tol=1e-9)
     return projected, changed
 
@@ -50,6 +49,9 @@ def _collect_value(tree: Expression, inputs: Mapping[str, float]) -> float:
         return float(inputs[tree.name])
     if isinstance(tree, ConstantOne):
         return 1.0
+    if isinstance(tree, ConstantLeaf):
+        val = tree.value.real if isinstance(tree.value, complex) else tree.value
+        return float(val)
 
     raise TypeError(f"Unsupported expression type: {type(tree)!r}")
 
@@ -64,11 +66,11 @@ class StabilizationStrategy(ABC):
 
 @dataclass(frozen=True, slots=True)
 class SoftClippingStrategy(StabilizationStrategy):
-    """Real-domain evaluation with soft clipping and positive projection."""
+    """Real-domain evaluation with hard clipping and positive projection."""
 
-    output_limit: float = 10.0
-    exp_input_limit: float = 10.0
-    positive_limit: float = 10.0
+    output_limit: float = 1e20
+    exp_input_limit: float = 50.0
+    positive_limit: float = 1e20
 
     def evaluate(self, tree: Expression, inputs: Mapping[str, float]) -> EvaluationResult:
         events: set[str] = set()
@@ -82,7 +84,7 @@ class SoftClippingStrategy(StabilizationStrategy):
         )
 
     def _evaluate_node(self, tree: Expression, inputs: Mapping[str, float], events: set[str]) -> float:
-        if isinstance(tree, (VariableLeaf, ConstantOne)):
+        if isinstance(tree, (VariableLeaf, ConstantOne, ConstantLeaf)):
             return _collect_value(tree, inputs)
 
         left_value = self._evaluate_node(tree.left, inputs, events)
@@ -111,11 +113,14 @@ class ComplexDomainStrategy(StabilizationStrategy):
 
     def evaluate(self, tree: Expression, inputs: Mapping[str, float]) -> EvaluationResult:
         events: set[str] = set()
-        value = self._evaluate_node(tree, inputs, events)
-        is_finite = math.isfinite(value.real) and math.isfinite(value.imag)
-        imaginary_magnitude = abs(value.imag)
-        penalty = self.imaginary_penalty * imaginary_magnitude
-        is_valid = is_finite and imaginary_magnitude <= self.imaginary_tolerance
+        raw_value = self._evaluate_node(tree, inputs, events)
+        # For trig macros (Euler identity) the root legitimately outputs a complex
+        # number whose real part is the target (cos or sin).  We extract the real
+        # part as the prediction and do NOT penalise the root's imaginary component.
+        value = raw_value.real
+        is_finite = math.isfinite(value)
+        penalty = 0.0
+        is_valid = is_finite
         if not is_finite:
             events.add("non_finite")
             penalty = math.inf
@@ -133,6 +138,8 @@ class ComplexDomainStrategy(StabilizationStrategy):
             return complex(float(inputs[tree.name]))
         if isinstance(tree, ConstantOne):
             return complex(1.0)
+        if isinstance(tree, ConstantLeaf):
+            return complex(tree.value)
 
         left_value = self._evaluate_node(tree.left, inputs, events)
         right_value = self._evaluate_node(tree.right, inputs, events)
@@ -143,6 +150,12 @@ class ComplexDomainStrategy(StabilizationStrategy):
             events.add("complex_real_clipped")
         if abs(right_value.imag) > 0.0 or right_value.real <= 0.0:
             events.add("complex_promotion")
+
+        # Guard against log(0): replace zero with a tiny epsilon so the tree
+        # remains numerically defined (log(0) -> -inf is approximated).
+        if right_value == 0j:
+            right_value = complex(1e-300, 0)
+            events.add("complex_log_zero_guard")
 
         return cmath.exp(safe_x) - cmath.log(right_value)
 
@@ -183,7 +196,7 @@ class LethalPruningStrategy(StabilizationStrategy):
         )
 
     def _evaluate_node(self, tree: Expression, inputs: Mapping[str, float], events: set[str]) -> float:
-        if isinstance(tree, (VariableLeaf, ConstantOne)):
+        if isinstance(tree, (VariableLeaf, ConstantOne, ConstantLeaf)):
             return _collect_value(tree, inputs)
 
         left_value = self._evaluate_node(tree.left, inputs, events)
@@ -225,7 +238,7 @@ class EMLNormStrategy(StabilizationStrategy):
         events: set[str],
         metadata: dict[str, float | int | str | bool],
     ) -> float:
-        if isinstance(tree, (VariableLeaf, ConstantOne)):
+        if isinstance(tree, (VariableLeaf, ConstantOne, ConstantLeaf)):
             return _collect_value(tree, inputs)
 
         left_value = self._evaluate_node(tree.left, inputs, events, metadata)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from eml_sr.stabilization.batch import evaluate_expression_numpy
+from eml_sr.stabilization.jax_eval import evaluate_expression_jax
 from eml_sr.stabilization.strategies import (
     ComplexDomainStrategy,
     EMLNormStrategy,
@@ -22,4 +23,5 @@ __all__ = [
     "StabilizationStrategy",
     "evaluate_expression",
     "evaluate_expression_numpy",
+    "evaluate_expression_jax",
 ]

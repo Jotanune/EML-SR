@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from eml_sr.ast import ConstantOne, EMLNode, VariableLeaf
+from eml_sr.ast import ConstantOne, ConstantLeaf, EMLNode, VariableLeaf
 
 
 def test_terminal_leaves_expose_expected_metadata() -> None:
     variable = VariableLeaf("x")
     constant = ConstantOne()
+    const_leaf = ConstantLeaf(3.5)
 
     assert variable.serialize() == "var:x"
     assert variable.depth() == 0
@@ -18,6 +19,12 @@ def test_terminal_leaves_expose_expected_metadata() -> None:
     assert constant.serialize() == "1"
     assert constant.depth() == 0
     assert constant.variables() == ()
+
+    assert const_leaf.serialize() == "const:3.5"
+    assert const_leaf.depth() == 0
+    assert const_leaf.variables() == ()
+    assert isinstance(const_leaf.value, float)
+
 
 
 def test_eml_node_serialization_is_deterministic() -> None:

@@ -16,26 +16,25 @@ from typing import Mapping
 
 import numpy as np
 
-from eml_sr.ast import ConstantOne, EMLNode, Expression, VariableLeaf
+from eml_sr.ast import ConstantOne, ConstantLeaf, EMLNode, Expression, VariableLeaf
 
 
 def _soft_clip_np(arr: np.ndarray, limit: float) -> np.ndarray:
-    """Element-wise soft clip via tanh, matching the scalar ``_soft_clip`` helper."""
-    return np.tanh(arr / limit) * limit
+    """Element-wise hard clip, matching the scalar ``_soft_clip`` helper."""
+    return np.clip(arr, -limit, limit)
 
 
-def _project_positive_np(arr: np.ndarray, limit: float, epsilon: float = 1e-6) -> np.ndarray:
+def _project_positive_np(arr: np.ndarray, limit: float, epsilon: float = 1e-300) -> np.ndarray:
     """Element-wise positive projection, matching the scalar ``_project_positive`` helper."""
-    span = max(limit - epsilon, epsilon)
-    return epsilon + ((np.tanh(arr / limit) + 1.0) * 0.5 * span)
+    return np.clip(arr, epsilon, limit)
 
 
 def evaluate_expression_numpy(
     tree: Expression,
     inputs: Mapping[str, np.ndarray],
-    output_limit: float = 10.0,
-    exp_input_limit: float = 10.0,
-    positive_limit: float = 10.0,
+    output_limit: float = 1e20,
+    exp_input_limit: float = 50.0,
+    positive_limit: float = 1e20,
 ) -> np.ndarray:
     """Evaluate an EML expression tree over N samples simultaneously.
 
@@ -60,6 +59,11 @@ def evaluate_expression_numpy(
     if isinstance(tree, ConstantOne):
         n = next(iter(inputs.values())).shape[0]
         return np.ones(n, dtype=float)
+
+    if isinstance(tree, ConstantLeaf):
+        n = next(iter(inputs.values())).shape[0]
+        val = tree.value.real if isinstance(tree.value, complex) else tree.value
+        return np.full(n, float(val), dtype=float)
 
     assert isinstance(tree, EMLNode)
 

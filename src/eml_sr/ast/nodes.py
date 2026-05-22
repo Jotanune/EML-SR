@@ -63,6 +63,33 @@ class ConstantOne(Expression):
 
 
 @dataclass(frozen=True, slots=True)
+class ConstantLeaf(Expression):
+    """Terminal node for an arbitrary scalar constant (real or complex)."""
+
+    value: float | complex
+
+    def __post_init__(self) -> None:
+        # Coerce to float when purely real, so real-domain strategies see a plain float.
+        v = self.value
+        if isinstance(v, complex) and v.imag == 0.0:
+            object.__setattr__(self, "value", float(v.real))
+        elif not isinstance(v, (int, float, complex)):
+            object.__setattr__(self, "value", float(v))
+
+    def serialize(self) -> str:
+        v = self.value
+        if isinstance(v, complex):
+            return f"const:{v.real:g}+{v.imag:g}j"
+        return f"const:{v}"
+
+    def depth(self) -> int:
+        return 0
+
+    def variables(self) -> tuple[str, ...]:
+        return ()
+
+
+@dataclass(frozen=True, slots=True)
 class EMLNode(Expression):
     """Binary node that applies the `eml(x, y)` operator to two children."""
 
@@ -81,4 +108,4 @@ class EMLNode(Expression):
         return tuple(sorted(names))
 
 
-__all__ = ["ConstantOne", "EMLNode", "Expression", "VariableLeaf"]
+__all__ = ["ConstantOne", "ConstantLeaf", "EMLNode", "Expression", "VariableLeaf"]

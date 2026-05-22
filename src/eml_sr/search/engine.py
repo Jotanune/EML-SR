@@ -9,11 +9,18 @@ from itertools import product
 from typing import Iterable, Mapping, Sequence
 
 import numpy as np
+import scipy.optimize
 
-from eml_sr.ast import ConstantOne, EMLNode, Expression, VariableLeaf
-from eml_sr.stabilization import StabilizationStrategy, evaluate_expression
+from eml_sr.ast import ConstantOne, ConstantLeaf, EMLNode, Expression, VariableLeaf
+from eml_sr.stabilization import (
+    StabilizationStrategy,
+    evaluate_expression,
+    ComplexDomainStrategy,
+)
 from eml_sr.stabilization.batch import evaluate_expression_numpy
+from eml_sr.stabilization import evaluate_expression_jax
 from eml_sr.stabilization.strategies import SoftClippingStrategy
+from eml_sr.search.dimensions import propagate_dimensions
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +64,9 @@ class SearchConfig:
     tournament_size: int = 3
     random_seed: int = 0
     macro_seed_ratio: float = 0.2
+    selection_method: str = "standard"
+    complexity_lambda: float = 0.0
+    periodic_polish_interval: int = 0
 
     def __post_init__(self) -> None:
         normalized_variables = tuple(variable.strip() for variable in self.variables if variable.strip())
@@ -78,6 +88,12 @@ class SearchConfig:
             raise ValueError("tournament_size must be at least 1.")
         if not 0.0 <= self.macro_seed_ratio <= 1.0:
             raise ValueError("macro_seed_ratio must be between 0 and 1.")
+        if self.selection_method not in ("standard", "nsga2"):
+            raise ValueError("selection_method must be either 'standard' or 'nsga2'.")
+        if self.complexity_lambda < 0.0:
+            raise ValueError("complexity_lambda must be non-negative.")
+        if self.periodic_polish_interval < 0:
+            raise ValueError("periodic_polish_interval must be non-negative.")
 
         object.__setattr__(self, "variables", normalized_variables)
 
@@ -105,6 +121,7 @@ class CandidateScore:
     fitness: float
     is_valid: bool
     events: tuple[str, ...]
+    dim_error: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,15 +162,37 @@ def generate_random_tree(
     )
 
 
-def build_product_macro(left_operand: Expression, right_operand: Expression) -> Expression:
-    """Build a product-like EML subtree from two operands."""
+def _eml_exp(z: Expression) -> Expression:
+    return EMLNode(z, ConstantOne())
 
-    return _macro_exp_like(
-        EMLNode(
-            _macro_log_like(left_operand),
-            _macro_log_like(right_operand),
-        )
-    )
+
+def _eml_log(z: Expression) -> Expression:
+    return EMLNode(ConstantOne(), _eml_exp(EMLNode(ConstantOne(), z)))
+
+
+def _eml_zero() -> Expression:
+    return _eml_log(ConstantOne())
+
+
+def _eml_sub(a: Expression, b: Expression) -> Expression:
+    return EMLNode(_eml_log(a), _eml_exp(b))
+
+
+def _eml_neg(z: Expression) -> Expression:
+    return _eml_sub(_eml_zero(), z)
+
+
+def _eml_add(a: Expression, b: Expression) -> Expression:
+    return _eml_sub(a, _eml_neg(b))
+
+
+def _eml_inv(z: Expression) -> Expression:
+    return _eml_exp(_eml_neg(_eml_log(z)))
+
+
+def build_product_macro(left_operand: Expression, right_operand: Expression) -> Expression:
+    """Build a mathematically exact product EML subtree from two operands."""
+    return _eml_exp(_eml_add(_eml_log(left_operand), _eml_log(right_operand)))
 
 
 def crear_macro_producto(nodo_x: Expression, nodo_y: Expression) -> Expression:
@@ -162,19 +201,70 @@ def crear_macro_producto(nodo_x: Expression, nodo_y: Expression) -> Expression:
 
 
 def build_division_macro(numerator: Expression, denominator: Expression) -> Expression:
-    """Build a division-like EML subtree from two operands."""
-
-    return _macro_exp_like(
-        EMLNode(
-            _macro_log_like(numerator),
-            denominator,
-        )
-    )
+    """Build a mathematically exact division EML subtree from two operands."""
+    return _eml_exp(EMLNode(_eml_log(_eml_log(numerator)), denominator))
 
 
 def crear_macro_division(nodo_numerador: Expression, nodo_denominador: Expression) -> Expression:
     """Crea un subárbol EML ya pre-ensamblado que, por su topología, emula una división."""
     return build_division_macro(nodo_numerador, nodo_denominador)
+
+
+def build_cosine_macro(argument: Expression) -> Expression:
+    """Build an EML subtree that evaluates to cos(argument) under ComplexDomainStrategy.
+
+    Topology: eml(i·argument, 1) = e^{i·argument} − ln(1) = e^{i·argument}.
+    Under ComplexDomainStrategy, the root output is complex; the real part equals
+    cos(argument) exactly via Euler's identity (Re(e^{ix}) = cos x).
+    """
+    i_node = ConstantLeaf(1j)  # imaginary unit
+    i_times_arg = build_product_macro(i_node, argument)  # topology: i·argument
+    return _eml_exp(i_times_arg)  # eml(i·arg, 1) = e^{i·arg}
+
+
+def crear_macro_coseno(nodo_argumento: Expression) -> Expression:
+    """Crea un subárbol EML que bajo ComplexDomainStrategy evalúa como cos(argumento)."""
+    return build_cosine_macro(nodo_argumento)
+
+
+def build_sine_macro(argument: Expression) -> Expression:
+    """Build an EML subtree that evaluates to sin(argument) under ComplexDomainStrategy.
+
+    Identity: sin(x) = Re(−i · e^{ix}).
+    Topology: product_macro(−i, eml(i·argument, 1)).
+    Under ComplexDomainStrategy, the real part of the root equals sin(argument).
+    """
+    cos_tree = build_cosine_macro(argument)  # evaluates to e^{i·argument}
+    neg_i_node = ConstantLeaf(-1j)  # −i
+    return build_product_macro(neg_i_node, cos_tree)  # Re(−i · e^{ix}) = sin(x)
+
+
+def crear_macro_seno(nodo_argumento: Expression) -> Expression:
+    """Crea un subárbol EML que bajo ComplexDomainStrategy evalúa como sin(argumento)."""
+    return build_sine_macro(nodo_argumento)
+
+
+def build_power_macro(base: Expression, exponent: float) -> Expression:
+    """Build a mathematically exact power EML subtree (base^exponent)."""
+    return _eml_exp(build_product_macro(ConstantLeaf(exponent), _eml_log(base)))
+
+
+def crear_macro_potencia(nodo_base: Expression, exponente: float) -> Expression:
+    """Crea un subárbol EML que bajo ComplexDomainStrategy evalúa como base^exponente."""
+    return build_power_macro(nodo_base, exponente)
+
+
+def build_offset_macro(variable: Expression, offset: float) -> Expression:
+    """Build an offset macro subtree: variable + offset (or variable - offset if negative)."""
+    if offset < 0:
+        return _eml_sub(variable, ConstantLeaf(abs(offset)))
+    else:
+        return _eml_add(variable, ConstantLeaf(offset))
+
+
+def crear_macro_offset(nodo_variable: Expression, offset: float) -> Expression:
+    """Crea un subárbol EML que evalúa como variable + offset."""
+    return build_offset_macro(nodo_variable, offset)
 
 
 def build_macro_seed_library(
@@ -197,6 +287,52 @@ def build_macro_seed_library(
             division_macro = build_division_macro(left_operand, right_operand)
             if division_macro.depth() <= max_depth:
                 macro_candidates.setdefault(division_macro.serialize(), division_macro)
+
+    # Trig and physical exact macros — only included when at least one variable is present and the
+    # depth budget allows the extra nesting.
+    for var_terminal in variable_terminals:
+        # x^2
+        x_sq = build_product_macro(var_terminal, var_terminal)
+        if x_sq.depth() <= max_depth:
+            macro_candidates.setdefault(x_sq.serialize(), x_sq)
+
+        # x^2 (native power)
+        x_sq_power = build_power_macro(var_terminal, 2.0)
+        if x_sq_power.depth() <= max_depth:
+            macro_candidates.setdefault(x_sq_power.serialize(), x_sq_power)
+
+        # sqrt(x)
+        x_sqrt_power = build_power_macro(var_terminal, 0.5)
+        if x_sqrt_power.depth() <= max_depth:
+            macro_candidates.setdefault(x_sqrt_power.serialize(), x_sqrt_power)
+
+        # 1/x
+        x_inv = _eml_inv(var_terminal)
+        if x_inv.depth() <= max_depth:
+            macro_candidates.setdefault(x_inv.serialize(), x_inv)
+
+        # exp(-0.5 * x^2)
+        gaussian = _eml_exp(_eml_neg(build_product_macro(ConstantLeaf(0.5), x_sq)))
+        if gaussian.depth() <= max_depth:
+            macro_candidates.setdefault(gaussian.serialize(), gaussian)
+
+        cosine_macro = build_cosine_macro(var_terminal)
+        if cosine_macro.depth() <= max_depth:
+            macro_candidates.setdefault(cosine_macro.serialize(), cosine_macro)
+        sine_macro = build_sine_macro(var_terminal)
+        if sine_macro.depth() <= max_depth:
+            macro_candidates.setdefault(sine_macro.serialize(), sine_macro)
+
+        # Offsets
+        offset_add = build_offset_macro(var_terminal, 1.0)
+        if offset_add.depth() <= max_depth:
+            macro_candidates.setdefault(offset_add.serialize(), offset_add)
+        offset_sub = build_offset_macro(var_terminal, -1.0)
+        if offset_sub.depth() <= max_depth:
+            macro_candidates.setdefault(offset_sub.serialize(), offset_sub)
+        offset_inv = _eml_sub(ConstantLeaf(1.0), var_terminal)
+        if offset_inv.depth() <= max_depth:
+            macro_candidates.setdefault(offset_inv.serialize(), offset_inv)
 
     return tuple(macro_candidates[key] for key in sorted(macro_candidates))
 
@@ -227,14 +363,103 @@ def initialize_population(
     return seeded_population
 
 
+def collect_constants(tree: Expression) -> list[float]:
+    """Collect the float values of all real-valued ConstantLeaf nodes in a depth-first traversal.
+
+    Complex-valued ConstantLeaf nodes (e.g. the imaginary unit ``1j`` used by trig
+    macros) are structural and are excluded from optimisation.
+    """
+    if isinstance(tree, ConstantLeaf):
+        if isinstance(tree.value, complex):
+            return []  # Structural complex constant -- not optimisable
+        return [float(tree.value)]
+    if isinstance(tree, EMLNode):
+        return collect_constants(tree.left) + collect_constants(tree.right)
+    return []
+
+
+def replace_constants(
+    tree: Expression,
+    values: Sequence[float],
+    index: int = 0,
+) -> tuple[Expression, int]:
+    """Replace all real-valued ConstantLeaf nodes with values from a sequence.
+
+    Complex-valued ConstantLeaf nodes are skipped and returned unchanged.
+    """
+    if isinstance(tree, ConstantLeaf):
+        if isinstance(tree.value, complex):
+            return tree, index  # Structural -- do not replace
+        return ConstantLeaf(values[index]), index + 1
+    if isinstance(tree, EMLNode):
+        left_new, index = replace_constants(tree.left, values, index)
+        right_new, index = replace_constants(tree.right, values, index)
+        return EMLNode(left_new, right_new), index
+    return tree, index
+
+
 def score_tree(
     tree: Expression,
     dataset: SearchDataset,
     strategy: StabilizationStrategy,
     affine_transform: AffineTransform | None = None,
     fit_affine: bool = True,
+    var_dims: dict[str, np.ndarray] | None = None,
+    dim_penalty_lambda: float = 10.0,
 ) -> CandidateScore:
-    """Score one tree against a dataset under a stabilization strategy."""
+    """Score one tree against a dataset under a stabilization strategy, optimizing constants if present."""
+    from eml_sr.search.dimensions import get_dimensional_error
+    dim_error = get_dimensional_error(tree, var_dims) if var_dims is not None else 0
+
+    initial_constants = collect_constants(tree)
+    if initial_constants:
+        def objective(params):
+            candidate_tree, _ = replace_constants(tree, params)
+            score = _score_tree_without_optimization(
+                candidate_tree, dataset, strategy, affine_transform, fit_affine
+            )
+            return score.rmse if math.isfinite(score.rmse) else 1e9
+
+        opt_res = scipy.optimize.minimize(
+            objective,
+            x0=np.array(initial_constants, dtype=float),
+            method="Nelder-Mead",
+            options={"maxiter": 30},
+        )
+        optimized_tree, _ = replace_constants(tree, opt_res.x)
+        base_score = _score_tree_without_optimization(
+            optimized_tree, dataset, strategy, affine_transform, fit_affine
+        )
+    else:
+        base_score = _score_tree_without_optimization(
+            tree, dataset, strategy, affine_transform, fit_affine
+        )
+
+    fitness = base_score.fitness
+    if math.isfinite(fitness):
+        fitness += dim_penalty_lambda * dim_error
+
+    return CandidateScore(
+        tree=base_score.tree,
+        predictions=base_score.predictions,
+        affine_transform=base_score.affine_transform,
+        rmse=base_score.rmse,
+        stability_penalty=base_score.stability_penalty,
+        fitness=fitness,
+        is_valid=base_score.is_valid and (dim_error == 0),
+        events=base_score.events,
+        dim_error=dim_error,
+    )
+
+
+def _score_tree_without_optimization(
+    tree: Expression,
+    dataset: SearchDataset,
+    strategy: StabilizationStrategy,
+    affine_transform: AffineTransform | None = None,
+    fit_affine: bool = True,
+) -> CandidateScore:
+    """Internal helper to score one tree without running constant optimization."""
 
     raw_predictions: list[float] = []
     squared_errors: list[float] = []
@@ -260,10 +485,14 @@ def score_tree(
 
     predictions = tuple(_apply_affine_prediction(prediction, resolved_affine) for prediction in raw_predictions)
     for prediction, target in zip(predictions, dataset.targets, strict=True):
-        if not math.isfinite(prediction):
+        if not math.isfinite(prediction) or not math.isfinite(target):
             squared_errors.append(math.inf)
         else:
-            squared_errors.append((prediction - target) ** 2)
+            diff = prediction - target
+            if abs(diff) > 1e150:
+                squared_errors.append(math.inf)
+            else:
+                squared_errors.append(diff ** 2)
 
     rmse = math.sqrt(sum(squared_errors) / len(squared_errors)) if all(math.isfinite(value) for value in squared_errors) else math.inf
     fitness = rmse + stability_penalty if math.isfinite(rmse) and math.isfinite(stability_penalty) else math.inf
@@ -290,7 +519,7 @@ def _dataset_to_numpy(dataset: SearchDataset) -> tuple[dict[str, np.ndarray], np
 
 def _fit_affine_numpy(predictions: np.ndarray, targets: np.ndarray) -> AffineTransform:
     """Least-squares affine fit using NumPy array operations."""
-    finite_mask = np.isfinite(predictions) & np.isfinite(targets)
+    finite_mask = np.isfinite(predictions) & np.isfinite(targets) & (np.abs(predictions) < 1e50)
     if not finite_mask.any():
         return AffineTransform()
 
@@ -314,13 +543,61 @@ def score_tree_numpy(
     inputs_np: dict[str, np.ndarray],
     targets_np: np.ndarray,
     strategy: SoftClippingStrategy,
+    var_dims: dict[str, np.ndarray] | None = None,
+    dim_penalty_lambda: float = 10.0,
 ) -> CandidateScore:
-    """Fast vectorized scoring using NumPy batch evaluation.
+    """Fast vectorized scoring using NumPy batch evaluation, optimizing constants if present."""
+    from eml_sr.search.dimensions import get_dimensional_error
+    dim_error = get_dimensional_error(tree, var_dims) if var_dims is not None else 0
 
-    Evaluates ``tree`` over all rows in ``inputs_np`` simultaneously then fits
-    an affine transform and computes RMSE.  Only ``SoftClippingStrategy`` is
-    supported; pass the strategy instance so that its clip limits are honoured.
-    """
+    initial_constants = collect_constants(tree)
+    if initial_constants:
+        def objective(params):
+            candidate_tree, _ = replace_constants(tree, params)
+            score = _score_tree_numpy_without_optimization(
+                candidate_tree, inputs_np, targets_np, strategy
+            )
+            return score.rmse if math.isfinite(score.rmse) else 1e9
+
+        opt_res = scipy.optimize.minimize(
+            objective,
+            x0=np.array(initial_constants, dtype=float),
+            method="Nelder-Mead",
+            options={"maxiter": 30},
+        )
+        optimized_tree, _ = replace_constants(tree, opt_res.x)
+        base_score = _score_tree_numpy_without_optimization(
+            optimized_tree, inputs_np, targets_np, strategy
+        )
+    else:
+        base_score = _score_tree_numpy_without_optimization(
+            tree, inputs_np, targets_np, strategy
+        )
+
+    fitness = base_score.fitness
+    if math.isfinite(fitness):
+        fitness += dim_penalty_lambda * dim_error
+
+    return CandidateScore(
+        tree=base_score.tree,
+        predictions=base_score.predictions,
+        affine_transform=base_score.affine_transform,
+        rmse=base_score.rmse,
+        stability_penalty=base_score.stability_penalty,
+        fitness=fitness,
+        is_valid=base_score.is_valid and (dim_error == 0),
+        events=base_score.events,
+        dim_error=dim_error,
+    )
+
+
+def _score_tree_numpy_without_optimization(
+    tree: Expression,
+    inputs_np: dict[str, np.ndarray],
+    targets_np: np.ndarray,
+    strategy: SoftClippingStrategy,
+) -> CandidateScore:
+    """Internal helper to score one tree via NumPy without running constant optimization."""
     raw_predictions = evaluate_expression_numpy(
         tree,
         inputs_np,
@@ -335,7 +612,9 @@ def score_tree_numpy(
         np.inf,
     )
     scaled = np.where(np.isfinite(scaled), scaled, np.inf)
-    squared_errors = np.where(np.isfinite(scaled), (scaled - targets_np) ** 2, np.inf)
+    diff = scaled - targets_np
+    diff_clipped = np.clip(diff, -1e50, 1e50)
+    squared_errors = np.where(np.isfinite(scaled), diff_clipped ** 2, np.inf)
     rmse = float(np.sqrt(squared_errors.mean())) if bool(np.all(np.isfinite(squared_errors))) else math.inf
     fitness = rmse
 
@@ -381,20 +660,155 @@ def crossover_trees(
     return _replace_subtree(left, target_path, donor_fitted)
 
 
+def _dataset_to_jax(dataset: SearchDataset) -> tuple[dict[str, jnp.ndarray], jnp.ndarray]:
+    """Helper to convert a SearchDataset to JAX jnp.ndarray dict and target array."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+    keys = list(dataset.samples[0].keys())
+    inputs = {k: jnp.array([s[k] for s in dataset.samples], dtype=jnp.float64) for k in keys}
+    targets = jnp.array(dataset.targets, dtype=jnp.float64)
+    return inputs, targets
+
+
+def polish_tree_jax(
+    tree: Expression,
+    dataset: SearchDataset,
+    strategy: StabilizationStrategy,
+    affine_transform: AffineTransform,
+    fit_affine: bool = True,
+    maxiter: int = 150,
+) -> CandidateScore:
+    """Run a high-precision constant polish using JAX autograd and L-BFGS-B on CPU/GPU."""
+    import jax
+    jax.config.update("jax_enable_x64", True)
+    import jax.numpy as jnp
+
+    initial_constants = collect_constants(tree)
+    num_consts = len(initial_constants)
+
+    inputs_jax, targets_jax = _dataset_to_jax(dataset)
+    use_clipping = not isinstance(strategy, ComplexDomainStrategy)
+
+    initial_params = list(initial_constants)
+    initial_params.append(float(affine_transform.scale))
+    initial_params.append(float(affine_transform.bias))
+    initial_params_arr = jnp.array(initial_params, dtype=jnp.float64)
+
+    def objective(params):
+        tree_consts = params[:num_consts]
+        scale = params[num_consts]
+        bias = params[num_consts + 1]
+
+        predictions = evaluate_expression_jax(
+            tree,
+            inputs_jax,
+            tree_consts,
+            use_clipping=use_clipping,
+        )
+
+        if not use_clipping:
+            real_predictions = jnp.real(scale * predictions + bias)
+        else:
+            real_predictions = scale * predictions + bias
+
+        diff = real_predictions - targets_jax
+        rmse = jnp.sqrt(jnp.mean(diff ** 2))
+        return jnp.where(jnp.isnan(rmse) | ~jnp.isfinite(rmse), 1e9, rmse)
+
+    val_and_grad_fn = jax.value_and_grad(objective)
+    jit_val_and_grad = jax.jit(val_and_grad_fn)
+
+    def scipy_objective(params_np):
+        params_jax = jnp.array(params_np, dtype=jnp.float64)
+        val, grad = jit_val_and_grad(params_jax)
+        return float(val), np.array(grad, dtype=np.float64)
+
+    opt_res = scipy.optimize.minimize(
+        fun=scipy_objective,
+        x0=np.array(initial_params, dtype=np.float64),
+        method="L-BFGS-B",
+        jac=True,
+        options={"maxiter": maxiter, "ftol": 1e-12, "gtol": 1e-12},
+    )
+
+    opt_params = opt_res.x
+    opt_tree_consts = opt_params[:num_consts]
+    opt_scale = float(opt_params[num_consts])
+    opt_bias = float(opt_params[num_consts + 1])
+
+    polished_tree, _ = replace_constants(tree, opt_tree_consts)
+    polished_affine = AffineTransform(scale=opt_scale, bias=opt_bias)
+
+    return _score_tree_without_optimization(
+        polished_tree, dataset, strategy, polished_affine, fit_affine=False
+    )
+
+
+def polish_tree_numpy(
+    tree: Expression,
+    dataset: SearchDataset,
+    strategy: StabilizationStrategy,
+    affine_transform: AffineTransform,
+    fit_affine: bool = True,
+    maxiter: int = 15,
+) -> CandidateScore:
+    """Run constant polish using standard NumPy/scalar evaluation and L-BFGS-B (finite differences)."""
+    initial_constants = collect_constants(tree)
+    if not initial_constants:
+        return _score_tree_without_optimization(tree, dataset, strategy, affine_transform, fit_affine)
+
+    def objective(params):
+        candidate_tree, _ = replace_constants(tree, params)
+        score = _score_tree_without_optimization(
+            candidate_tree, dataset, strategy, affine_transform, fit_affine
+        )
+        return score.rmse if math.isfinite(score.rmse) else 1e9
+
+    opt_res = scipy.optimize.minimize(
+        objective,
+        x0=np.array(initial_constants, dtype=float),
+        method="L-BFGS-B",
+        options={"maxiter": maxiter, "ftol": 1e-5, "gtol": 1e-5},
+    )
+
+    polished_tree, _ = replace_constants(tree, opt_res.x)
+    return _score_tree_without_optimization(
+        polished_tree, dataset, strategy, affine_transform, fit_affine
+    )
+
+
+def polish_candidate(
+    candidate: CandidateScore,
+    dataset: SearchDataset,
+    strategy: StabilizationStrategy,
+    maxiter: int = 15,
+    method: str = "L-BFGS-B",
+) -> CandidateScore:
+    """Polish a candidate's constants during search using fast NumPy optimization."""
+    return polish_tree_numpy(
+        candidate.tree,
+        dataset,
+        strategy,
+        candidate.affine_transform,
+        fit_affine=True,
+        maxiter=maxiter,
+    )
+
+
 def run_search(
     dataset: SearchDataset,
     config: SearchConfig,
     strategy: StabilizationStrategy,
+    var_dims: dict[str, np.ndarray] | None = None,
 ) -> SearchResult:
-    """Run a baseline genetic search loop and return the best discovered tree.
+    """Run a genetic search loop and return the best discovered tree.
 
-    When ``strategy`` is a ``SoftClippingStrategy`` the evaluation loop uses the
-    NumPy-vectorized fast path: the dataset is pre-extracted into contiguous arrays
-    once and each tree is scored over all rows in a single recursive NumPy pass.
-    All other strategies fall back to the original scalar evaluation loop.
+    Supports 'standard' selection or 'nsga2' diversity-preservation Pareto selection.
+    Optional complexity penalty is applied to fitness if config.complexity_lambda > 0.0.
     """
+    import dataclasses
     rng = random.Random(config.random_seed)
-    population = initialize_population(rng, config)
     history: list[GenerationSummary] = []
     best_candidate: CandidateScore | None = None
 
@@ -404,42 +818,61 @@ def run_search(
     if use_numpy_backend:
         inputs_np, targets_np = _dataset_to_numpy(dataset)
 
-    for generation in range(config.generations + 1):
-        if use_numpy_backend:
-            assert inputs_np is not None and targets_np is not None
-            scored_population = sorted(
-                (score_tree_numpy(tree, inputs_np, targets_np, strategy) for tree in population),
-                key=_score_sort_key,
-            )
-        else:
-            scored_population = sorted(
-                (score_tree(tree, dataset, strategy) for tree in population),
-                key=_score_sort_key,
-            )
-        generation_best = scored_population[0]
-        if best_candidate is None or _score_sort_key(generation_best) < _score_sort_key(best_candidate):
-            best_candidate = generation_best
+    # 1. Initialize and score initial generation 0
+    population = initialize_population(rng, config)
+    if use_numpy_backend:
+        assert inputs_np is not None and targets_np is not None
+        scored_parents = [score_tree_numpy(tree, inputs_np, targets_np, strategy, var_dims=var_dims, dim_penalty_lambda=0.0) for tree in population]
+    else:
+        scored_parents = [score_tree(tree, dataset, strategy, var_dims=var_dims, dim_penalty_lambda=0.0) for tree in population]
 
-        history.append(
-            GenerationSummary(
-                generation=generation,
-                best_fitness=generation_best.fitness,
-                best_rmse=generation_best.rmse,
-                best_penalty=generation_best.stability_penalty,
-                best_serialization=generation_best.tree.serialize(),
-            )
+    if config.complexity_lambda > 0.0:
+        scored_parents = [
+            dataclasses.replace(c, fitness=c.fitness + config.complexity_lambda * get_node_count(c.tree))
+            if math.isfinite(c.fitness) else c
+            for c in scored_parents
+        ]
+
+    scored_parents_sorted = sorted(scored_parents, key=_score_sort_key)
+    generation_best = scored_parents_sorted[0]
+    best_candidate = generation_best
+
+    history.append(
+        GenerationSummary(
+            generation=0,
+            best_fitness=generation_best.fitness,
+            best_rmse=generation_best.rmse,
+            best_penalty=generation_best.stability_penalty,
+            best_serialization=generation_best.tree.serialize(),
         )
-        if generation == config.generations:
-            break
+    )
 
-        pool_size = max(config.elite_size + 1, config.population_size // 2)
-        parent_pool = scored_population[:pool_size]
-        next_population: list[Expression] = [candidate.tree for candidate in scored_population[: config.elite_size]]
+    if config.generations > 0:
+        # Form initial offspring Q_0
+        if config.selection_method == "nsga2":
+            parent_metrics = assign_nsga2_metrics(scored_parents)
+        else:
+            pool_size = max(config.elite_size + 1, config.population_size // 2)
+            parent_pool = scored_parents_sorted[:pool_size]
 
-        while len(next_population) < config.population_size:
-            parent_a = _tournament_select(parent_pool, rng, config.tournament_size)
+        offspring: list[Expression] = []
+        # Elites carried over to next population directly in standard selection
+        if config.selection_method != "nsga2":
+            next_population_elites = [candidate.tree for candidate in scored_parents_sorted[:config.elite_size]]
+        else:
+            next_population_elites = []
+
+        while len(offspring) < config.population_size - len(next_population_elites):
+            if config.selection_method == "nsga2":
+                parent_a = _nsga2_tournament_select(parent_metrics, rng, config.tournament_size)
+            else:
+                parent_a = _tournament_select(parent_pool, rng, config.tournament_size)
+
             if rng.random() < config.crossover_rate:
-                parent_b = _tournament_select(parent_pool, rng, config.tournament_size)
+                if config.selection_method == "nsga2":
+                    parent_b = _nsga2_tournament_select(parent_metrics, rng, config.tournament_size)
+                else:
+                    parent_b = _tournament_select(parent_pool, rng, config.tournament_size)
                 child = crossover_trees(parent_a.tree, parent_b.tree, rng, config.max_depth)
             else:
                 child = parent_a.tree
@@ -447,9 +880,123 @@ def run_search(
             if rng.random() < config.mutation_rate:
                 child = mutate_tree(child, rng, config.variables, config.max_depth)
 
-            next_population.append(child)
+            offspring.append(child)
 
-        population = next_population
+        # 2. Main generation loop (generations 1 to G)
+        for generation in range(1, config.generations + 1):
+            G = config.generations
+            progress = generation / G if G > 0 else 1.0
+            if progress < 0.3:
+                current_lambda = 0.0
+            elif progress < 0.8:
+                r = (progress - 0.3) / (0.8 - 0.3)
+                current_lambda = 1.0 + r * (50.0 - 1.0)
+            else:
+                current_lambda = 10000.0
+
+            # Re-evaluate parent fitness to keep penalties synchronized with current_lambda
+            scored_parents = [
+                dataclasses.replace(
+                    c,
+                    fitness=(c.rmse + c.stability_penalty + current_lambda * c.dim_error + config.complexity_lambda * get_node_count(c.tree))
+                    if math.isfinite(c.rmse) and math.isfinite(c.stability_penalty)
+                    else math.inf
+                )
+                for c in scored_parents
+            ]
+
+            if use_numpy_backend:
+                assert inputs_np is not None and targets_np is not None
+                scored_offspring = [score_tree_numpy(tree, inputs_np, targets_np, strategy, var_dims=var_dims, dim_penalty_lambda=current_lambda) for tree in offspring]
+            else:
+                scored_offspring = [score_tree(tree, dataset, strategy, var_dims=var_dims, dim_penalty_lambda=current_lambda) for tree in offspring]
+
+            if config.complexity_lambda > 0.0:
+                scored_offspring = [
+                    dataclasses.replace(c, fitness=c.fitness + config.complexity_lambda * get_node_count(c.tree))
+                    if math.isfinite(c.fitness) else c
+                    for c in scored_offspring
+                ]
+
+            # Survivor selection
+            if config.selection_method == "nsga2":
+                # Combine parents and offspring
+                combined_pool = scored_parents + scored_offspring
+                # Select top N survivors
+                scored_parents = nsga2_select(combined_pool, config.population_size)
+            else:
+                # Elites from scored_parents carried forward, rest are filled by offspring
+                scored_elites = scored_parents_sorted[:config.elite_size]
+                scored_parents = scored_elites + scored_offspring[:config.population_size - config.elite_size]
+
+            scored_parents_sorted = sorted(scored_parents, key=_score_sort_key)
+            generation_best = scored_parents_sorted[0]
+            if _score_sort_key(generation_best) < _score_sort_key(best_candidate):
+                best_candidate = generation_best
+
+            # Periodic constant polishing for top candidates
+            if config.periodic_polish_interval > 0 and generation % config.periodic_polish_interval == 0 and generation < config.generations:
+                # Polish top 5% of the population
+                polish_count = max(1, int(len(scored_parents) * 0.05))
+                for idx in range(polish_count):
+                    candidate_to_polish = scored_parents_sorted[idx]
+                    polished = polish_candidate(
+                        candidate_to_polish,
+                        dataset,
+                        strategy,
+                        maxiter=15,  # quick polish during search
+                        method="L-BFGS-B",
+                    )
+                    parent_idx = scored_parents.index(candidate_to_polish)
+                    scored_parents[parent_idx] = polished
+
+                # Re-sort and update best candidate
+                scored_parents_sorted = sorted(scored_parents, key=_score_sort_key)
+                generation_best = scored_parents_sorted[0]
+                if _score_sort_key(generation_best) < _score_sort_key(best_candidate):
+                    best_candidate = generation_best
+
+            history.append(
+                GenerationSummary(
+                    generation=generation,
+                    best_fitness=generation_best.fitness,
+                    best_rmse=generation_best.rmse,
+                    best_penalty=generation_best.stability_penalty,
+                    best_serialization=generation_best.tree.serialize(),
+                )
+            )
+
+            if generation == config.generations:
+                break
+
+            # Form next parent pool
+            if config.selection_method == "nsga2":
+                parent_metrics = assign_nsga2_metrics(scored_parents)
+            else:
+                pool_size = max(config.elite_size + 1, config.population_size // 2)
+                parent_pool = scored_parents_sorted[:pool_size]
+                next_population_elites = [candidate.tree for candidate in scored_parents_sorted[:config.elite_size]]
+
+            offspring = []
+            while len(offspring) < config.population_size - len(next_population_elites):
+                if config.selection_method == "nsga2":
+                    parent_a = _nsga2_tournament_select(parent_metrics, rng, config.tournament_size)
+                else:
+                    parent_a = _tournament_select(parent_pool, rng, config.tournament_size)
+
+                if rng.random() < config.crossover_rate:
+                    if config.selection_method == "nsga2":
+                        parent_b = _nsga2_tournament_select(parent_metrics, rng, config.tournament_size)
+                    else:
+                        parent_b = _tournament_select(parent_pool, rng, config.tournament_size)
+                    child = crossover_trees(parent_a.tree, parent_b.tree, rng, config.max_depth)
+                else:
+                    child = parent_a.tree
+
+                if rng.random() < config.mutation_rate:
+                    child = mutate_tree(child, rng, config.variables, config.max_depth)
+
+                offspring.append(child)
 
     assert best_candidate is not None
     return SearchResult(
@@ -460,17 +1007,14 @@ def run_search(
 
 
 def _random_terminal(rng: random.Random, variables: Sequence[str]) -> Expression:
-    options: list[Expression] = [ConstantOne()]
-    options.extend(VariableLeaf(variable) for variable in variables)
-    return rng.choice(options)
+    p = rng.random()
+    if variables and p < 0.40:
+        return VariableLeaf(rng.choice(variables))
+    elif p < 0.70:
+        return ConstantOne()
+    else:
+        return ConstantLeaf(rng.uniform(-1.0, 1.0))
 
-
-def _macro_log_like(operand: Expression) -> Expression:
-    return EMLNode(ConstantOne(), operand)
-
-
-def _macro_exp_like(operand: Expression) -> Expression:
-    return EMLNode(operand, ConstantOne())
 
 
 def _prediction_to_float(value: float | complex) -> float:
@@ -487,7 +1031,7 @@ def _fit_affine_transform(
     finite_pairs = [
         (float(prediction), float(target))
         for prediction, target in zip(predictions, targets, strict=True)
-        if math.isfinite(prediction) and math.isfinite(target)
+        if math.isfinite(prediction) and math.isfinite(target) and abs(prediction) < 1e50
     ]
     if not finite_pairs:
         return AffineTransform()
@@ -558,10 +1102,13 @@ def _fit_subtree_depth(tree: Expression, max_depth: int, rng: random.Random) -> 
 
 def _collapse_to_terminal(tree: Expression, rng: random.Random) -> Expression:
     variables = tree.variables()
-    if variables and rng.random() < 0.75:
+    p = rng.random()
+    if variables and p < 0.70:
         return VariableLeaf(rng.choice(variables))
-
-    return ConstantOne()
+    elif p < 0.85:
+        return ConstantOne()
+    else:
+        return ConstantLeaf(rng.uniform(-1.0, 1.0))
 
 
 def _tournament_select(
@@ -596,6 +1143,146 @@ def _score_sort_key(candidate: CandidateScore) -> tuple[float, float, float, str
     )
 
 
+def get_node_count(tree: Expression) -> int:
+    """Recursively count the number of nodes in the EML tree."""
+    if isinstance(tree, EMLNode):
+        return 1 + get_node_count(tree.left) + get_node_count(tree.right)
+    return 1
+
+
+def compute_pareto_fronts(population: list[CandidateScore]) -> list[list[int]]:
+    """Compute the Pareto fronts of a population using non-dominated sorting.
+
+    Objectives to minimize: (fitness, node_count).
+    Returns a list of lists of indices into the population representing each front.
+    """
+    n = len(population)
+    objs = []
+    for c in population:
+        fit_val = c.fitness if math.isfinite(c.fitness) else 1e100
+        nc = get_node_count(c.tree)
+        objs.append((fit_val, nc))
+
+    dominates = [[] for _ in range(n)]
+    dominated_by_count = [0] * n
+    fronts = [[]]
+
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            obj_i = objs[i]
+            obj_j = objs[j]
+            if (obj_i[0] <= obj_j[0] and obj_i[1] <= obj_j[1]) and (
+                obj_i[0] < obj_j[0] or obj_i[1] < obj_j[1]
+            ):
+                dominates[i].append(j)
+            elif (obj_j[0] <= obj_i[0] and obj_j[1] <= obj_i[1]) and (
+                obj_j[0] < obj_i[0] or obj_j[1] < obj_i[1]
+            ):
+                dominated_by_count[i] += 1
+
+        if dominated_by_count[i] == 0:
+            fronts[0].append(i)
+
+    i = 0
+    while len(fronts[i]) > 0:
+        next_front = []
+        for p in fronts[i]:
+            for q in dominates[p]:
+                dominated_by_count[q] -= 1
+                if dominated_by_count[q] == 0:
+                    next_front.append(q)
+        i += 1
+        fronts.append(next_front)
+
+    if not fronts[-1]:
+        fronts.pop()
+
+    return fronts
+
+
+def compute_crowding_distances(population: list[CandidateScore], front_indices: list[int]) -> dict[int, float]:
+    """Compute crowding distances for individuals in a single front."""
+    distances = {idx: 0.0 for idx in front_indices}
+    if len(front_indices) <= 2:
+        for idx in front_indices:
+            distances[idx] = math.inf
+        return distances
+
+    fit_vals = []
+    nc_vals = []
+    for idx in front_indices:
+        c = population[idx]
+        fit_vals.append((idx, c.fitness if math.isfinite(c.fitness) else 1e100))
+        nc_vals.append((idx, get_node_count(c.tree)))
+
+    # Objective 1: Fitness
+    fit_vals.sort(key=lambda x: x[1])
+    min_fit, max_fit = fit_vals[0][1], fit_vals[-1][1]
+    distances[fit_vals[0][0]] = math.inf
+    distances[fit_vals[-1][0]] = math.inf
+    fit_range = max_fit - min_fit
+    if fit_range > 0:
+        for i in range(1, len(fit_vals) - 1):
+            idx = fit_vals[i][0]
+            distances[idx] += (fit_vals[i+1][1] - fit_vals[i-1][1]) / fit_range
+
+    # Objective 2: Node Count
+    nc_vals.sort(key=lambda x: x[1])
+    min_nc, max_nc = nc_vals[0][1], nc_vals[-1][1]
+    distances[nc_vals[0][0]] = math.inf
+    distances[nc_vals[-1][0]] = math.inf
+    nc_range = max_nc - min_nc
+    if nc_range > 0:
+        for i in range(1, len(nc_vals) - 1):
+            idx = nc_vals[i][0]
+            distances[idx] += (nc_vals[i+1][1] - nc_vals[i-1][1]) / nc_range
+
+    return distances
+
+
+def assign_nsga2_metrics(population: list[CandidateScore]) -> list[tuple[CandidateScore, int, float]]:
+    """Compute Pareto rank and crowding distance for each individual in the population."""
+    fronts = compute_pareto_fronts(population)
+    metrics = [None] * len(population)
+
+    for rank, front in enumerate(fronts):
+        distances = compute_crowding_distances(population, front)
+        for idx in front:
+            metrics[idx] = (population[idx], rank, distances[idx])
+
+    return metrics
+
+
+def nsga2_select(population: list[CandidateScore], count: int) -> list[CandidateScore]:
+    """Select 'count' individuals from the population using NSGA-II selection."""
+    fronts = compute_pareto_fronts(population)
+    selected_indices = []
+
+    for front in fronts:
+        if len(selected_indices) + len(front) <= count:
+            selected_indices.extend(front)
+        else:
+            distances = compute_crowding_distances(population, front)
+            sorted_front = sorted(front, key=lambda idx: distances[idx], reverse=True)
+            slots_needed = count - len(selected_indices)
+            selected_indices.extend(sorted_front[:slots_needed])
+            break
+
+    return [population[idx] for idx in selected_indices]
+
+
+def _nsga2_tournament_select(
+    pool_metrics: Sequence[tuple[CandidateScore, int, float]],
+    rng: random.Random,
+    tournament_size: int,
+) -> CandidateScore:
+    sampled = rng.sample(list(pool_metrics), k=min(tournament_size, len(pool_metrics)))
+    best = min(sampled, key=lambda x: (x[1], -x[2]))
+    return best[0]
+
+
 __all__ = [
     "AffineTransform",
     "CandidateScore",
@@ -603,15 +1290,24 @@ __all__ = [
     "SearchConfig",
     "SearchDataset",
     "SearchResult",
+    "build_cosine_macro",
     "build_division_macro",
     "build_macro_seed_library",
+    "build_offset_macro",
     "build_product_macro",
+    "build_sine_macro",
+    "collect_constants",
+    "crear_macro_coseno",
     "crear_macro_division",
+    "crear_macro_offset",
     "crear_macro_producto",
+    "crear_macro_seno",
     "crossover_trees",
     "generate_random_tree",
+    "get_node_count",
     "initialize_population",
     "mutate_tree",
+    "replace_constants",
     "run_search",
     "score_tree",
     "score_tree_numpy",
