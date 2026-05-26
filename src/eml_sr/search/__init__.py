@@ -34,6 +34,7 @@ from eml_sr.search.engine import (
     polish_tree_numpy,
     polish_candidate,
 )
+from eml_sr.search.regressor import EMLRegressor
 
 __all__ = [
     "AffineTransform",
@@ -66,4 +67,5 @@ __all__ = [
     "polish_tree_jax",
     "polish_tree_numpy",
     "polish_candidate",
+    "EMLRegressor",
 ]
