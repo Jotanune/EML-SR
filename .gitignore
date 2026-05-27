@@ -18,3 +18,10 @@ dist/
 .DS_Store
 datasets/
 artifacts/
+
+# LaTeX
+*.aux
+*.log
+*.out
+*.toc
+*.synctex.gz
